@@ -252,14 +252,14 @@ def _dialog_summary(d):
     }
 
 
-async def _list_dialogs(client):
-    dialogs = await client.get_dialogs(limit=50)
+async def _list_dialogs(client, limit=50):
+    dialogs = await client.get_dialogs(limit=limit)
     return [_dialog_summary(d) for d in dialogs]
 
 
-def list_dialogs(session_string):
+def list_dialogs(session_string, limit=50):
     try:
-        return _run(_with_client(session_string, _list_dialogs))
+        return _run(_with_client(session_string, lambda client: _list_dialogs(client, limit)))
     except FloodWaitError as e:
         raise TeleliteError(
             "Rate limited by Telegram, please wait.", code="flood_wait", retry_after=e.seconds

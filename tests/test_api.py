@@ -144,6 +144,37 @@ def test_chats_success_passes_through_can_reply(client, session_token):
     assert chats[1]["can_reply"] is False
 
 
+def test_chats_default_limit_is_50(client, session_token):
+    token, _ = session_token
+    with patch("telelite.api.list_dialogs") as mock_dialogs:
+        mock_dialogs.return_value = []
+        client.get("/chats", headers=auth_header(token))
+    assert mock_dialogs.call_args.kwargs["limit"] == 50
+
+
+def test_chats_limit_is_passed_and_clamped(client, session_token):
+    token, _ = session_token
+    with patch("telelite.api.list_dialogs") as mock_dialogs:
+        mock_dialogs.return_value = []
+        client.get("/chats?limit=20", headers=auth_header(token))
+        assert mock_dialogs.call_args.kwargs["limit"] == 20
+        client.get("/chats?limit=999", headers=auth_header(token))
+        assert mock_dialogs.call_args.kwargs["limit"] == 50
+        client.get("/chats?limit=0", headers=auth_header(token))
+        assert mock_dialogs.call_args.kwargs["limit"] == 1
+
+
+def test_list_dialogs_passes_limit_to_telegram():
+    import asyncio
+    from unittest.mock import AsyncMock
+    from telelite.telegram_client import _list_dialogs
+
+    mock_client = AsyncMock()
+    mock_client.get_dialogs.return_value = []
+    asyncio.run(_list_dialogs(mock_client, 20))
+    mock_client.get_dialogs.assert_awaited_once_with(limit=20)
+
+
 def test_list_dialogs_can_reply_self_owned_channel():
     import pytest
     from unittest.mock import AsyncMock, MagicMock

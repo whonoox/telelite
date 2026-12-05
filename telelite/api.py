@@ -117,8 +117,12 @@ def login_verify():
 @bp.route("/chats", methods=["GET"])
 @require_auth
 def chats():
+    # ?limit=N asks for only the N most recent chats (1..50, default 50).
+    # Clients with small reply buffers, like the NooxShell phone app, use it
+    # to keep the reply well inside what they can hold.
+    limit = max(1, min(request.args.get("limit", default=MAX_BATCH_AVATAR_IDS, type=int), MAX_BATCH_AVATAR_IDS))
     try:
-        dialogs = list_dialogs(g.session_string)
+        dialogs = list_dialogs(g.session_string, limit=limit)
     except TeleliteError as e:
         return _error_response(e)
     return jsonify(chats=dialogs)
