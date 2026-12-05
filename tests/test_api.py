@@ -1,6 +1,6 @@
 from unittest.mock import patch
 
-from telelite import db
+from telelite import config, db
 from telelite.telegram_client import TeleliteError
 from .conftest import auth_header
 
@@ -122,6 +122,74 @@ def test_chats_timed_out_token_is_session_expired(client, session_token):
     # and it stays "expired" on later requests, after the row is gone
     resp = client.get("/chats", headers=auth_header(token))
     assert resp.get_json()["error"] == "session_expired"
+
+
+def _guess(client, n, addr="203.0.113.7"):
+    for i in range(n):
+        resp = client.get(
+            "/chats", headers=auth_header(f"guess-{addr}-{i}"),
+            environ_base={"REMOTE_ADDR": addr},
+        )
+    return resp
+
+
+def test_wrong_tokens_lock_that_address_out(client, session_token, monkeypatch):
+    monkeypatch.setattr(config, "AUTH_FAIL_IP_LIMIT", 3)
+    token, _ = session_token
+    assert _guess(client, 3).status_code == 401
+    resp = _guess(client, 1)
+    assert resp.status_code == 429
+    body = resp.get_json()
+    assert body["error"] == "too_many_attempts"
+    assert 0 < body["retry_after"] <= config.AUTH_FAIL_IP_WINDOW_MINUTES * 60
+    assert resp.headers["Retry-After"] == str(body["retry_after"])
+    # even a good token isn't checked from there: that would reveal the right guess
+    locked = client.get(
+        "/chats", headers=auth_header(token), environ_base={"REMOTE_ADDR": "203.0.113.7"}
+    )
+    assert locked.status_code == 429
+    # another address is unaffected
+    with patch("telelite.api.list_dialogs", return_value=[]):
+        ok = client.get(
+            "/chats", headers=auth_header(token), environ_base={"REMOTE_ADDR": "198.51.100.1"}
+        )
+    assert ok.status_code == 200
+
+
+def test_wrong_tokens_from_many_addresses_lock_everyone(client, monkeypatch):
+    monkeypatch.setattr(config, "AUTH_FAIL_GLOBAL_LIMIT", 4)
+    for i in range(4):
+        assert _guess(client, 1, addr=f"192.0.2.{i}").status_code == 401
+    assert _guess(client, 1, addr="192.0.2.99").status_code == 429
+
+
+def test_lockout_ends_when_failures_age_out(client, monkeypatch):
+    from datetime import timedelta
+    monkeypatch.setattr(config, "AUTH_FAIL_IP_LIMIT", 2)
+    _guess(client, 2)
+    assert _guess(client, 1).status_code == 429
+    with db._connect() as conn:  # noqa: SLF001
+        old = db._iso(db._now() - timedelta(minutes=config.AUTH_FAIL_IP_WINDOW_MINUTES + 1))
+        conn.execute("UPDATE auth_failures SET failed_at = ?", (old,))
+    assert _guess(client, 1).status_code == 401
+
+
+def test_expired_and_missing_tokens_dont_count_as_guesses(client, session_token, monkeypatch):
+    monkeypatch.setattr(config, "AUTH_FAIL_IP_LIMIT", 1)
+    token, _ = session_token
+    _expire(token)
+    for _ in range(3):
+        assert client.get("/chats", headers=auth_header(token)).get_json()["error"] == "session_expired"
+        assert client.get("/chats").get_json()["error"] == "not_authenticated"
+    assert _guess(client, 1, addr="127.0.0.1").status_code == 401
+
+
+def test_web_lockout_says_how_long_to_wait(client, monkeypatch):
+    monkeypatch.setattr(config, "AUTH_FAIL_IP_LIMIT", 1)
+    _guess(client, 1, addr="127.0.0.1")
+    client.set_cookie("telelite_token", "another-guess")
+    resp = client.get("/web/chats", follow_redirects=True)
+    assert b"Too many wrong logins" in resp.data
 
 
 def test_auth_accepts_cookie_as_well_as_bearer(client, session_token):

@@ -16,7 +16,7 @@ from .telegram_client import (
     send_message,
     verify_code,
 )
-from .utils import cookie_is_secure, parse_chat_id
+from .utils import client_ip, cookie_is_secure, parse_chat_id
 
 bp = Blueprint("api", __name__)
 
@@ -40,13 +40,16 @@ def require_auth(fn):
         token = _get_token()
         if not token:
             return jsonify(error="not_authenticated"), 401
-        session_row = db.get_session(token)
+        # "session_expired" only for a token that really was a session once;
+        # anything else (a typo, a phone token unlocked with the wrong PIN)
+        # was never valid, and too many of those lock token checks for a while.
+        session_row, problem, retry_after = db.lookup_session(token, client_ip())
+        if problem == "too_many_attempts":
+            resp = jsonify(error=problem, retry_after=retry_after)
+            resp.headers["Retry-After"] = str(retry_after)
+            return resp, 429
         if session_row is None:
-            # "session_expired" only for a token that really was a session
-            # once; anything else (a typo, a phone token unlocked with the
-            # wrong PIN) was never valid.
-            error = "session_expired" if db.session_ended(token) else "not_authenticated"
-            return jsonify(error=error), 401
+            return jsonify(error=problem), 401
         g.token = token
         g.telegram_user_id = session_row["telegram_user_id"]
         g.session_string = crypto.decrypt(session_row["encrypted_session"])

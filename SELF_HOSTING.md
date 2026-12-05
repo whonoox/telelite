@@ -113,6 +113,15 @@ link. Opening that link on the phone itself triggers the OTA install flow.
 - Logged-in sessions use a sliding expiry (`SESSION_TTL_HOURS`, default 24h):
   any authenticated request extends it; going quiet for that long invalidates
   the token and the row is purged.
+- Wrong tokens are throttled: a token that was never issued counts as a
+  failure, and 5 of them in 15 minutes from one address, or 20 in an hour
+  from everyone together (`AUTH_FAIL_*` in `telelite/config.py`), stop all
+  token checks until the oldest age out. The API answers 429
+  `{"error": "too_many_attempts", "retry_after": <seconds>}`. Good tokens are
+  refused too during that time, because accepting them would tell a guesser
+  which guess was right. That matters for a phone that keeps its token
+  locked with a short PIN. Expired tokens and requests with no token don't
+  count. Failures are kept for an hour, with the address.
 - Pending logins (phone number submitted, code not yet entered) expire after
   `PENDING_LOGIN_TTL_MINUTES` (default 10 min).
 - Logout (`POST /logout`) deletes the session row immediately — no grace

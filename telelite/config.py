@@ -29,6 +29,15 @@ TURSO_AUTH_TOKEN = os.environ.get("TURSO_AUTH_TOKEN", "")
 TELEGRAM_ALLOWED_USER_IDS = frozenset(
     int(x) for x in os.environ.get("TELEGRAM_ALLOWED_USER_IDS", "").split(",") if x.strip()
 )
+# Throttle on tokens that were never issued (guesses, or a phone's
+# PIN-locked token unlocked with the wrong PIN): this many failures in this
+# many minutes from one address, or from all addresses together, stops token
+# checks until the oldest age out. The global cap is what bounds a guesser
+# with many addresses: at 20 an hour, a 4-digit PIN takes up to three weeks.
+AUTH_FAIL_IP_LIMIT = int(os.environ.get("AUTH_FAIL_IP_LIMIT", "5"))
+AUTH_FAIL_IP_WINDOW_MINUTES = int(os.environ.get("AUTH_FAIL_IP_WINDOW_MINUTES", "15"))
+AUTH_FAIL_GLOBAL_LIMIT = int(os.environ.get("AUTH_FAIL_GLOBAL_LIMIT", "20"))
+AUTH_FAIL_GLOBAL_WINDOW_MINUTES = int(os.environ.get("AUTH_FAIL_GLOBAL_WINDOW_MINUTES", "60"))
 PENDING_LOGIN_TTL_MINUTES = int(os.environ.get("PENDING_LOGIN_TTL_MINUTES", "10"))
 COOKIE_NAME = "telelite_token"
 

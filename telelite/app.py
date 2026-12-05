@@ -4,6 +4,7 @@ from flask_cors import CORS
 from . import config, db
 from .api import bp as api_bp
 from .downloads import bp as downloads_bp
+from .utils import client_ip
 from .web import bp as web_bp
 
 
@@ -33,7 +34,7 @@ def create_app():
     @app.route("/")
     def index():
         token = request.cookies.get(config.COOKIE_NAME)
-        if token and db.get_session(token):
+        if token and db.lookup_session(token, client_ip())[0]:
             return redirect(url_for("web.chats"))
         return redirect(url_for("web.login_phone"))
 

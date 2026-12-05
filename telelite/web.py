@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import math
 import secrets
 from functools import wraps
 
@@ -24,7 +25,7 @@ from .telegram_client import (
     verify_code,
 )
 from .photos import message_photo_jpeg
-from .utils import cookie_is_secure, parse_chat_id, phone_text
+from .utils import client_ip, cookie_is_secure, parse_chat_id, phone_text
 
 bp = Blueprint("web", __name__, url_prefix="/web")
 
@@ -83,9 +84,13 @@ def require_web_auth(fn):
     @wraps(fn)
     def wrapper(*args, **kwargs):
         token = request.cookies.get(config.COOKIE_NAME)
-        session_row = db.get_session(token) if token else None
+        if not token:
+            return redirect(url_for("web.login_phone"))
+        session_row, problem, retry_after = db.lookup_session(token, client_ip())
+        if problem == "too_many_attempts":
+            return redirect(url_for("web.login_phone", wait=retry_after))
         if session_row is None:
-            return redirect(url_for("web.login_phone", expired="1" if token else None))
+            return redirect(url_for("web.login_phone", expired="1"))
         g.token = token
         g.telegram_user_id = session_row["telegram_user_id"]
         g.session_string = crypto.decrypt(session_row["encrypted_session"])
@@ -98,7 +103,13 @@ def require_web_auth(fn):
 
 @bp.route("/login", methods=["GET"])
 def login_phone():
-    error = "Session expired, please log in again." if request.args.get("expired") else None
+    wait = request.args.get("wait", type=int)
+    if wait:
+        error = f"Too many wrong logins. Try again in {math.ceil(wait / 60)} min."
+    elif request.args.get("expired"):
+        error = "Session expired, please log in again."
+    else:
+        error = None
     return render_template("login_phone.html", error=error, phone_number="")
 
 
