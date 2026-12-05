@@ -42,7 +42,11 @@ def require_auth(fn):
             return jsonify(error="not_authenticated"), 401
         session_row = db.get_session(token)
         if session_row is None:
-            return jsonify(error="session_expired"), 401
+            # "session_expired" only for a token that really was a session
+            # once; anything else (a typo, a phone token unlocked with the
+            # wrong PIN) was never valid.
+            error = "session_expired" if db.session_ended(token) else "not_authenticated"
+            return jsonify(error=error), 401
         g.token = token
         g.telegram_user_id = session_row["telegram_user_id"]
         g.session_string = crypto.decrypt(session_row["encrypted_session"])

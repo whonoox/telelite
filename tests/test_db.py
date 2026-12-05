@@ -83,3 +83,30 @@ def test_purge_expired_removes_old_rows_only(app):
     with db._connect() as conn:  # noqa: SLF001
         remaining = {r[0] for r in conn.execute("SELECT token FROM sessions").fetchall()}
     assert remaining == {"tok_fresh"}
+
+
+def test_purged_session_is_remembered_as_ended(app):
+    db.create_session("tok4", 1, "+1000", crypto.encrypt("s"))
+    with db._connect() as conn:  # noqa: SLF001
+        conn.execute(
+            "UPDATE sessions SET expires_at = ? WHERE token = ?",
+            (db._iso(db._now() - timedelta(hours=1)), "tok4"),
+        )
+    assert not db.session_ended("tok4")
+    db.purge_expired()
+    assert db.session_ended("tok4")
+    assert not db.session_ended("never-issued")
+    # only a hash is kept, never the token itself
+    with db._connect() as conn:  # noqa: SLF001
+        stored = [r[0] for r in conn.execute("SELECT token_hash FROM ended_sessions").fetchall()]
+    assert "tok4" not in stored and len(stored) == 1
+
+
+def test_ended_sessions_are_forgotten_after_a_while(app):
+    with db._connect() as conn:  # noqa: SLF001
+        conn.execute(
+            "INSERT INTO ended_sessions (token_hash, ended_at) VALUES (?, ?)",
+            (db._token_hash("old"), db._iso(db._now() - timedelta(days=db.ENDED_SESSION_MEMORY_DAYS + 1))),
+        )
+    db.purge_expired()
+    assert not db.session_ended("old")

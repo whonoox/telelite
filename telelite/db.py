@@ -1,3 +1,4 @@
+import hashlib
 import os
 import sqlite3
 from contextlib import contextmanager
@@ -17,6 +18,14 @@ CREATE TABLE IF NOT EXISTS sessions (
     expires_at TEXT NOT NULL
 );
 
+-- Hashes of tokens whose session timed out, kept for a while so a client
+-- can be told "your login expired" rather than "this token was never
+-- valid" (e.g. a phone token unlocked with the wrong PIN).
+CREATE TABLE IF NOT EXISTS ended_sessions (
+    token_hash TEXT PRIMARY KEY,
+    ended_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS pending_logins (
     pending_id TEXT PRIMARY KEY,
     phone_number TEXT NOT NULL,
@@ -25,6 +34,23 @@ CREATE TABLE IF NOT EXISTS pending_logins (
     created_at TEXT NOT NULL
 );
 """
+
+
+# How long a timed-out token is still recognised as "expired".
+ENDED_SESSION_MEMORY_DAYS = 30
+
+
+def _token_hash(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def _remember_ended(conn, tokens):
+    now_iso = _iso(_now())
+    for token in tokens:
+        conn.execute(
+            "INSERT OR REPLACE INTO ended_sessions (token_hash, ended_at) VALUES (?, ?)",
+            (_token_hash(token), now_iso),
+        )
 
 
 def _now():
@@ -128,6 +154,7 @@ def get_session(token):
             return None
         if _now() > _parse(row["expires_at"]) or not is_allowed_user(row["telegram_user_id"]):
             conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
+            _remember_ended(conn, [token])
             return None
         now = _now()
         new_expiry = now + timedelta(hours=config.SESSION_TTL_HOURS)
@@ -138,6 +165,17 @@ def get_session(token):
     return row
 
 
+def session_ended(token):
+    """True if this token belonged to a session that has since timed out
+    (within the last ENDED_SESSION_MEMORY_DAYS), as opposed to a token that
+    was never issued."""
+    with _connect() as conn:
+        row = _fetchone(
+            conn, "SELECT 1 AS found FROM ended_sessions WHERE token_hash = ?", (_token_hash(token),)
+        )
+    return row is not None
+
+
 def delete_session(token):
     with _connect() as conn:
         conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
@@ -146,6 +184,10 @@ def delete_session(token):
 def purge_expired():
     now_iso = _iso(_now())
     with _connect() as conn:
+        cursor = conn.execute("SELECT token FROM sessions WHERE expires_at < ?", (now_iso,))
+        _remember_ended(conn, [r[0] for r in cursor.fetchall()])
         conn.execute("DELETE FROM sessions WHERE expires_at < ?", (now_iso,))
+        forget = _iso(_now() - timedelta(days=ENDED_SESSION_MEMORY_DAYS))
+        conn.execute("DELETE FROM ended_sessions WHERE ended_at < ?", (forget,))
         cutoff = _iso(_now() - timedelta(minutes=config.PENDING_LOGIN_TTL_MINUTES))
         conn.execute("DELETE FROM pending_logins WHERE created_at < ?", (cutoff,))

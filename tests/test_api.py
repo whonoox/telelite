@@ -98,9 +98,29 @@ def test_chats_requires_auth(client):
     assert resp.get_json()["error"] == "not_authenticated"
 
 
-def test_chats_rejects_invalid_token(client):
+def test_chats_rejects_unknown_token_as_not_authenticated(client):
     resp = client.get("/chats", headers=auth_header("not-a-real-token"))
     assert resp.status_code == 401
+    assert resp.get_json()["error"] == "not_authenticated"
+
+
+def _expire(token):
+    from datetime import timedelta
+    with db._connect() as conn:  # noqa: SLF001
+        conn.execute(
+            "UPDATE sessions SET expires_at = ? WHERE token = ?",
+            (db._iso(db._now() - timedelta(hours=1)), token),
+        )
+
+
+def test_chats_timed_out_token_is_session_expired(client, session_token):
+    token, _ = session_token
+    _expire(token)
+    resp = client.get("/chats", headers=auth_header(token))
+    assert resp.status_code == 401
+    assert resp.get_json()["error"] == "session_expired"
+    # and it stays "expired" on later requests, after the row is gone
+    resp = client.get("/chats", headers=auth_header(token))
     assert resp.get_json()["error"] == "session_expired"
 
 
