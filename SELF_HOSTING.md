@@ -110,7 +110,8 @@ link. Opening that link on the phone itself triggers the OTA install flow.
 
 - Telegram session strings are encrypted at rest with `MASTER_KEY` (see
   `telelite/crypto.py`, `telelite/db.py`).
-- Logged-in sessions use a sliding expiry (`SESSION_TTL_HOURS`, default 24h):
+- Logged-in sessions use a sliding expiry (`SESSION_TTL_HOURS`, default 7
+  days):
   any authenticated request extends it; going quiet for that long invalidates
   the token and the row is purged.
 - Wrong tokens are throttled: a token that was never issued counts as a

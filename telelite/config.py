@@ -16,7 +16,8 @@ TELEGRAM_API_ID = int(_require("TELEGRAM_API_ID"))
 TELEGRAM_API_HASH = _require("TELEGRAM_API_HASH")
 MASTER_KEY = _require("MASTER_KEY").encode()
 FLASK_SECRET_KEY = _require("FLASK_SECRET_KEY")
-SESSION_TTL_HOURS = int(os.environ.get("SESSION_TTL_HOURS", "24"))
+# A login ends after this long without use (each request slides it forward).
+SESSION_TTL_HOURS = int(os.environ.get("SESSION_TTL_HOURS", str(7 * 24)))
 DATABASE_PATH = os.environ.get("DATABASE_PATH", "data/telelite.db")
 # When set, sessions live in a hosted Turso (libSQL) database instead of the
 # local SQLite file above. Needed on hosts with no persistent disk (e.g.
