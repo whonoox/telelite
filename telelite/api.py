@@ -244,6 +244,37 @@ def get_chat_messages(chat_id):
     # The phone apps only show "text", so a message without any gets a
     # label for what it is instead, e.g. "[photo]".
     msgs = [dict(m, text=m["text"] or f"[{m.get('media') or 'non-text message'}]") for m in msgs]
+    max_bytes = request.args.get("max_bytes", type=int)
+    if max_bytes:
+        return _within_bytes(msgs, max(MIN_MESSAGES_BYTES, max_bytes))
+    return jsonify(messages=msgs)
+
+
+# The smallest ?max_bytes honoured: room for one message with a few words.
+MIN_MESSAGES_BYTES = 200
+
+
+def _within_bytes(msgs, max_bytes):
+    """?max_bytes=N, for clients with a fixed-size reply buffer (the NooxShell
+    phone app): the newest messages whose reply body fits in N bytes. Older
+    ones are left out (the client can page back with before_id as usual);
+    if even the newest message alone is too big, its text is shortened to
+    fit and the message gets "cut": true."""
+    def size(ms):
+        return len(jsonify(messages=ms).get_data())
+
+    while len(msgs) > 1 and size(msgs) > max_bytes:
+        msgs = msgs[1:]
+    if msgs and size(msgs) > max_bytes:
+        text = msgs[0]["text"]
+        lo, hi = 0, len(text)  # longest prefix (in characters) that fits
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if size([dict(msgs[0], text=text[:mid] + "...", cut=True)]) <= max_bytes:
+                lo = mid
+            else:
+                hi = mid - 1
+        msgs = [dict(msgs[0], text=text[:lo] + "...", cut=True)]
     return jsonify(messages=msgs)
 
 

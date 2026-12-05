@@ -232,6 +232,40 @@ def test_chats_unknown_folder_falls_back_to_all_chats(client, session_token):
     assert len(data["chats"]) == 3
 
 
+def _msgs(n, text="hello there"):
+    return [{"id": i, "out": i % 2 == 0, "text": f"{text} {i}", "media": None} for i in range(1, n + 1)]
+
+
+def test_messages_max_bytes_keeps_newest_that_fit(client, session_token):
+    token, _ = session_token
+    with patch("telelite.api.get_messages") as mock_get:
+        mock_get.return_value = _msgs(20)
+        resp = client.get("/chats/1/messages?limit=20&max_bytes=400", headers=auth_header(token))
+    assert len(resp.get_data()) <= 400
+    ids = [m["id"] for m in resp.get_json()["messages"]]
+    assert ids == list(range(ids[0], 21))  # a run ending with the newest
+    assert 1 < len(ids) < 20
+
+
+def test_messages_max_bytes_cuts_one_huge_message(client, session_token):
+    token, _ = session_token
+    with patch("telelite.api.get_messages") as mock_get:
+        mock_get.return_value = _msgs(3, text="አበበ " * 400)  # Amharic: 6 bytes a letter as \u escapes
+        resp = client.get("/chats/1/messages?max_bytes=1000", headers=auth_header(token))
+    assert len(resp.get_data()) <= 1000
+    (m,) = resp.get_json()["messages"]
+    assert m["id"] == 3 and m["cut"] is True and m["text"].endswith("...")
+    assert len(resp.get_data()) > 900  # uses the room it has
+
+
+def test_messages_without_max_bytes_unchanged(client, session_token):
+    token, _ = session_token
+    with patch("telelite.api.get_messages") as mock_get:
+        mock_get.return_value = _msgs(20)
+        data = client.get("/chats/1/messages", headers=auth_header(token)).get_json()
+    assert len(data["messages"]) == 20 and not any("cut" in m for m in data["messages"])
+
+
 def test_chats_folder_error_is_reported(client, session_token):
     token, _ = session_token
     with patch("telelite.api.load_chat_list") as mock_load:
