@@ -164,6 +164,62 @@ def test_chats_limit_is_passed_and_clamped(client, session_token):
         assert mock_dialogs.call_args.kwargs["limit"] == 1
 
 
+def _sections():
+    def chat(i, unread=0):
+        return {
+            "chat_id": i, "name": f"Chat {i}", "unread_count": unread, "can_reply": True,
+            "has_photo": False, "kind": "contact", "unread": bool(unread), "muted": False,
+            "archived": False, "date": None,
+        }
+    return [
+        {"id": 0, "title": "All chats", "unread": 1, "total": 3,
+         "chats": [chat(1, unread=2), chat(2), chat(3)]},
+        {"id": 2, "title": "Work", "unread": 0, "total": 1, "chats": [chat(3)]},
+    ]
+
+
+def test_chats_folder_gives_tabs_and_that_folders_chats(client, session_token):
+    token, _ = session_token
+    with patch("telelite.api.load_chat_list") as mock_load:
+        mock_load.return_value = _sections()
+        resp = client.get("/chats?folder=2", headers=auth_header(token))
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert data["folder"] == 2
+    assert data["folders"] == [
+        {"id": 0, "title": "All chats", "unread": 1},
+        {"id": 2, "title": "Work", "unread": 0},
+    ]
+    assert [c["chat_id"] for c in data["chats"]] == [3]
+    # only the fields a /chats reply always has, not the folder-rule extras
+    assert set(data["chats"][0]) == {"chat_id", "name", "unread_count", "can_reply", "has_photo"}
+
+
+def test_chats_folder_respects_limit(client, session_token):
+    token, _ = session_token
+    with patch("telelite.api.load_chat_list") as mock_load:
+        mock_load.return_value = _sections()
+        data = client.get("/chats?folder=0&limit=2", headers=auth_header(token)).get_json()
+    assert [c["chat_id"] for c in data["chats"]] == [1, 2]
+
+
+def test_chats_unknown_folder_falls_back_to_all_chats(client, session_token):
+    token, _ = session_token
+    with patch("telelite.api.load_chat_list") as mock_load:
+        mock_load.return_value = _sections()
+        data = client.get("/chats?folder=99", headers=auth_header(token)).get_json()
+    assert data["folder"] == 0
+    assert len(data["chats"]) == 3
+
+
+def test_chats_folder_error_is_reported(client, session_token):
+    token, _ = session_token
+    with patch("telelite.api.load_chat_list") as mock_load:
+        mock_load.side_effect = TeleliteError("Rate limited", code="flood_wait", retry_after=5)
+        resp = client.get("/chats?folder=0", headers=auth_header(token))
+    assert resp.status_code == 429
+
+
 def test_list_dialogs_passes_limit_to_telegram():
     import asyncio
     from unittest.mock import AsyncMock

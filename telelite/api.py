@@ -10,6 +10,7 @@ from .telegram_client import (
     TeleliteError,
     get_messages,
     list_dialogs,
+    load_chat_list,
     log_out,
     send_code,
     send_message,
@@ -121,11 +122,37 @@ def chats():
     # Clients with small reply buffers, like the NooxShell phone app, use it
     # to keep the reply well inside what they can hold.
     limit = max(1, min(request.args.get("limit", default=MAX_BATCH_AVATAR_IDS, type=int), MAX_BATCH_AVATAR_IDS))
+    if "folder" in request.args:
+        return _folder_chats(request.args.get("folder", type=int), limit)
     try:
         dialogs = list_dialogs(g.session_string, limit=limit)
     except TeleliteError as e:
         return _error_response(e)
     return jsonify(chats=dialogs)
+
+
+# The fields of a chat in a /chats reply; folder sections carry more
+# (kind, muted, date, ...) that only the browser client's folder rules use.
+_CHAT_FIELDS = ("chat_id", "name", "unread_count", "can_reply", "has_photo", "is_self")
+
+
+def _folder_chats(folder_id, limit):
+    """?folder=<id>: one Telegram folder's chats plus the list of folders,
+    so a client can draw folder tabs and the current tab from one reply.
+    Folder 0 is "All chats"; an id that doesn't exist (any more) falls back
+    to it, and "folder" in the reply says which one was used."""
+    try:
+        sections = load_chat_list(g.session_string)
+    except TeleliteError as e:
+        return _error_response(e)
+    current = next((s for s in sections if s["id"] == folder_id), sections[0])
+    return jsonify(
+        folder=current["id"],
+        folders=[{"id": s["id"], "title": s["title"], "unread": s["unread"]} for s in sections],
+        chats=[
+            {k: c[k] for k in _CHAT_FIELDS if k in c} for c in current["chats"][:limit]
+        ],
+    )
 
 
 @bp.route("/chats/<chat_id>/avatar", methods=["GET"])
