@@ -266,6 +266,24 @@ def test_messages_without_max_bytes_unchanged(client, session_token):
     assert len(data["messages"]) == 20 and not any("cut" in m for m in data["messages"])
 
 
+def test_post_message_reads_json_without_content_type(client, session_token):
+    token, _ = session_token
+    with patch("telelite.api.send_message") as mock_send:
+        mock_send.return_value = {"id": 7, "date": None}
+        resp = client.post(
+            "/chats/-100123/messages", data='{"text": "selam"}', headers=auth_header(token)
+        )
+    assert resp.status_code == 200
+    assert resp.get_json()["message"]["id"] == 7
+    assert mock_send.call_args.args[1:] == (-100123, "selam")
+
+
+def test_post_message_non_object_body_is_rejected(client, session_token):
+    token, _ = session_token
+    resp = client.post("/chats/1/messages", data='["x"]', headers=auth_header(token))
+    assert resp.status_code == 400
+
+
 def test_chats_folder_error_is_reported(client, session_token):
     token, _ = session_token
     with patch("telelite.api.load_chat_list") as mock_load:

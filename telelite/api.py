@@ -284,7 +284,11 @@ def post_chat_message(chat_id):
     parsed_chat_id = parse_chat_id(chat_id)
     if parsed_chat_id is None:
         return jsonify(error="invalid_request", message="chat_id must be an integer"), 400
-    data = request.get_json(silent=True) or {}
+    # force=True: read the body as JSON whatever Content-Type says, so small
+    # clients (the NooxShell phone app) needn't send the header.
+    data = request.get_json(force=True, silent=True) or {}
+    if not isinstance(data, dict):
+        data = {}
     text = (data.get("text") or "").strip()
     if not text:
         return jsonify(error="invalid_request", message="text is required"), 400
