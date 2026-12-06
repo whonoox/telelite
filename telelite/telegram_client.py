@@ -524,29 +524,30 @@ def get_messages(session_string, chat_id, before_id=None, limit=20):
 _PHOTO_FETCH_MIN_PX = 320
 
 
-def _pick_photo_size(photo):
+def _pick_photo_size(photo, min_px=_PHOTO_FETCH_MIN_PX):
     sizes = [s for s in photo.sizes if hasattr(s, "w") and hasattr(s, "h")]
     if not sizes:
         return None
     sizes.sort(key=lambda s: max(s.w, s.h))
-    return next((s for s in sizes if max(s.w, s.h) >= _PHOTO_FETCH_MIN_PX), sizes[-1])
+    return next((s for s in sizes if max(s.w, s.h) >= min_px), sizes[-1])
 
 
-async def _download_message_photo(client, chat_id, message_id):
+async def _download_message_photo(client, chat_id, message_id, min_px):
     entity = await _resolve_entity(client, chat_id)
     m = await client.get_messages(entity, ids=message_id)
     if m is None or not _is_photo(m):
         return None
-    return await client.download_media(m, file=bytes, thumb=_pick_photo_size(m.photo))
+    return await client.download_media(m, file=bytes, thumb=_pick_photo_size(m.photo, min_px))
 
 
-def download_message_photo(session_string, chat_id, message_id):
-    """Raw JPEG bytes of a message's photo at a modest size, or None if the
-    message doesn't exist or isn't a photo. Always hits Telegram."""
+def download_message_photo(session_string, chat_id, message_id, min_px=_PHOTO_FETCH_MIN_PX):
+    """Raw JPEG bytes of a message's photo, the smallest size Telegram has
+    that is at least min_px on its long side (or its biggest), or None if
+    the message doesn't exist or isn't a photo. Always hits Telegram."""
     try:
         return _run(
             _with_client(
-                session_string, lambda c: _download_message_photo(c, chat_id, message_id)
+                session_string, lambda c: _download_message_photo(c, chat_id, message_id, min_px)
             )
         )
     except FloodWaitError as e:

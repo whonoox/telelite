@@ -6,6 +6,7 @@ from flask import Blueprint, Response, g, jsonify, request
 
 from . import config, crypto, db
 from .avatars import get_avatar_thumbnail, get_avatar_thumbnails
+from .photos import message_photo_fitted
 from .telegram_client import (
     TeleliteError,
     get_messages,
@@ -279,6 +280,47 @@ def _within_bytes(msgs, max_bytes):
                 hi = mid - 1
         msgs = [dict(msgs[0], text=text[:lo] + "...", cut=True)]
     return jsonify(messages=msgs)
+
+
+# Box and byte budget limits for a message photo (see get_message_photo).
+PHOTO_DEFAULT_PX = (160, 200)
+PHOTO_MAX_PX = 640
+MIN_PHOTO_BYTES = 1000
+
+
+@bp.route("/chats/<chat_id>/messages/<int:message_id>/photo", methods=["GET"])
+@require_auth
+def get_message_photo(chat_id, message_id):
+    """A message's photo as a baseline JPEG fitting ?w= x ?h= pixels (aspect
+    kept, never enlarged; default 160x200, at most 640) and, with
+    ?max_bytes=N, at most N bytes: the best quality that fits, then a
+    smaller picture. For clients that decode JPEG themselves into a
+    fixed-size buffer, like the NooxShell phone app. Messages with a photo
+    say "media": "photo" in /messages."""
+    parsed_chat_id = parse_chat_id(chat_id)
+    if parsed_chat_id is None:
+        return jsonify(error="invalid_request", message="chat_id must be an integer"), 400
+
+    def side(name, default):
+        value = request.args.get(name, default=default, type=int)
+        return max(16, min(value, PHOTO_MAX_PX))
+
+    max_w, max_h = side("w", PHOTO_DEFAULT_PX[0]), side("h", PHOTO_DEFAULT_PX[1])
+    max_bytes = request.args.get("max_bytes", type=int)
+    if max_bytes is not None:
+        max_bytes = max(MIN_PHOTO_BYTES, max_bytes)
+    try:
+        photo = message_photo_fitted(
+            g.session_string, parsed_chat_id, message_id, max_w, max_h, max_bytes
+        )
+    except TeleliteError as e:
+        return _error_response(e)
+    if photo is None:
+        return jsonify(error="not_found", message="No photo in this message."), 404
+    resp = Response(photo, mimetype="image/jpeg")
+    # A message's photo never changes; only this account may see it.
+    resp.headers["Cache-Control"] = "private, max-age=604800"
+    return resp
 
 
 @bp.route("/chats/<chat_id>/messages", methods=["POST"])
