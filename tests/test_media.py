@@ -109,3 +109,61 @@ def test_api_messages_label_media_in_text(client, session_token):
     with patch("telelite.api.get_messages", return_value=MESSAGES):
         data = client.get("/chats/5/messages", headers={"Authorization": f"Bearer {token}"}).get_json()
     assert [m["text"] for m in data["messages"]] == ["[photo]", "look", "[sticker]", "cool clip", "plain"]
+
+
+def _busy_jpeg(size=(800, 600)):
+    """A photo-like image (noise over a gradient) that doesn't compress to
+    nothing, so byte budgets actually bite."""
+    import random
+    rnd = random.Random(1)
+    img = Image.new("RGB", size)
+    img.putdata([
+        ((x * 255 // size[0] + rnd.randint(0, 60)) % 256, (y * 255 // size[1]) % 256, rnd.randint(0, 255))
+        for y in range(size[1]) for x in range(size[0])
+    ])
+    raw = io.BytesIO()
+    img.save(raw, format="JPEG", quality=90)
+    return raw.getvalue()
+
+
+def test_fit_jpeg_keeps_aspect_and_never_enlarges():
+    raw = _busy_jpeg()
+    assert Image.open(io.BytesIO(photos.fit_jpeg(raw, 240, 300))).size == (240, 180)
+    small = io.BytesIO()
+    Image.new("RGB", (50, 40), "blue").save(small, format="JPEG")
+    assert Image.open(io.BytesIO(photos.fit_jpeg(small.getvalue(), 240, 300))).size == (50, 40)
+
+
+def test_fit_jpeg_meets_the_byte_budget_as_baseline():
+    raw = _busy_jpeg()
+    roomy = photos.fit_jpeg(raw, 240, 300, max_bytes=60000)
+    assert Image.open(io.BytesIO(roomy)).size == (240, 180)
+    tight = photos.fit_jpeg(raw, 240, 300, max_bytes=1400)
+    assert len(tight) <= 1400
+    img = Image.open(io.BytesIO(tight))
+    assert img.size[0] < 240  # had to shrink, not just drop quality
+    assert not img.info.get("progressive") and not img.info.get("progression")
+    assert "exif" not in img.info and "icc_profile" not in img.info
+
+
+def test_api_photo_route(client, session_token):
+    token, session_string = session_token
+    headers = {"Authorization": f"Bearer {token}"}
+    with patch("telelite.api.message_photo_fitted", return_value=b"jpegbytes") as mock_photo:
+        resp = client.get("/chats/5/messages/9/photo?w=240&h=9999&max_bytes=10", headers=headers)
+        assert resp.data == b"jpegbytes" and resp.mimetype == "image/jpeg"
+        assert resp.headers["Cache-Control"].startswith("private")
+        # sides capped at 640, the budget raised to the 1000-byte floor
+        mock_photo.assert_called_once_with(session_string, 5, 9, 240, 640, 1000)
+        client.get("/chats/5/messages/9/photo", headers=headers)
+        assert mock_photo.call_args.args[3:] == (160, 200, None)
+    with patch("telelite.api.message_photo_fitted", return_value=None):
+        resp = client.get("/chats/5/messages/9/photo", headers=headers)
+    assert resp.status_code == 404 and resp.get_json()["error"] == "not_found"
+    assert client.get("/chats/5/messages/9/photo").status_code == 401
+
+
+def test_api_photo_fetches_the_smallest_size_covering_the_box():
+    with patch("telelite.photos.download_message_photo", return_value=_busy_jpeg()) as dl:
+        photos.message_photo_fitted("s", 5, 9, 240, 300, 7000)
+    dl.assert_called_once_with("s", 5, 9, min_px=300)

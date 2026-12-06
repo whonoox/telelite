@@ -16,7 +16,8 @@ TELEGRAM_API_ID = int(_require("TELEGRAM_API_ID"))
 TELEGRAM_API_HASH = _require("TELEGRAM_API_HASH")
 MASTER_KEY = _require("MASTER_KEY").encode()
 FLASK_SECRET_KEY = _require("FLASK_SECRET_KEY")
-SESSION_TTL_HOURS = int(os.environ.get("SESSION_TTL_HOURS", "24"))
+# A login ends after this long without use (each request slides it forward).
+SESSION_TTL_HOURS = int(os.environ.get("SESSION_TTL_HOURS", str(7 * 24)))
 DATABASE_PATH = os.environ.get("DATABASE_PATH", "data/telelite.db")
 # When set, sessions live in a hosted Turso (libSQL) database instead of the
 # local SQLite file above. Needed on hosts with no persistent disk (e.g.
@@ -29,6 +30,15 @@ TURSO_AUTH_TOKEN = os.environ.get("TURSO_AUTH_TOKEN", "")
 TELEGRAM_ALLOWED_USER_IDS = frozenset(
     int(x) for x in os.environ.get("TELEGRAM_ALLOWED_USER_IDS", "").split(",") if x.strip()
 )
+# Throttle on tokens that were never issued (guesses, or a phone's
+# PIN-locked token unlocked with the wrong PIN): this many failures in this
+# many minutes from one address, or from all addresses together, stops token
+# checks until the oldest age out. The global cap is what bounds a guesser
+# with many addresses: at 20 an hour, a 4-digit PIN takes up to three weeks.
+AUTH_FAIL_IP_LIMIT = int(os.environ.get("AUTH_FAIL_IP_LIMIT", "5"))
+AUTH_FAIL_IP_WINDOW_MINUTES = int(os.environ.get("AUTH_FAIL_IP_WINDOW_MINUTES", "15"))
+AUTH_FAIL_GLOBAL_LIMIT = int(os.environ.get("AUTH_FAIL_GLOBAL_LIMIT", "20"))
+AUTH_FAIL_GLOBAL_WINDOW_MINUTES = int(os.environ.get("AUTH_FAIL_GLOBAL_WINDOW_MINUTES", "60"))
 PENDING_LOGIN_TTL_MINUTES = int(os.environ.get("PENDING_LOGIN_TTL_MINUTES", "10"))
 COOKIE_NAME = "telelite_token"
 

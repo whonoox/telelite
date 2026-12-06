@@ -1,3 +1,4 @@
+import os
 import re
 
 from flask import request
@@ -14,6 +15,19 @@ def cookie_is_secure():
     changes the flag on its own response."""
     forwarded = request.headers.get("X-Forwarded-Proto", "").split(",")[0].strip()
     return request.is_secure or forwarded == "https"
+
+
+def client_ip():
+    """The caller's address, for throttling. On Vercel the first
+    X-Forwarded-For entry is the client (Vercel overwrites the header, so it
+    can't be faked); elsewhere the header could be, so use the socket's peer.
+    Behind your own proxy that is the proxy, which only makes the per-address
+    limit shared -- the global limit holds either way."""
+    if os.environ.get("VERCEL"):
+        forwarded = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+        if forwarded:
+            return forwarded
+    return request.remote_addr or "unknown"
 
 
 def is_allowed_user(telegram_user_id):

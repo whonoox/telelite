@@ -6,16 +6,18 @@ from flask import Blueprint, Response, g, jsonify, request
 
 from . import config, crypto, db
 from .avatars import get_avatar_thumbnail, get_avatar_thumbnails
+from .photos import message_photo_fitted
 from .telegram_client import (
     TeleliteError,
     get_messages,
     list_dialogs,
+    load_chat_list,
     log_out,
     send_code,
     send_message,
     verify_code,
 )
-from .utils import cookie_is_secure, parse_chat_id
+from .utils import client_ip, cookie_is_secure, parse_chat_id
 
 bp = Blueprint("api", __name__)
 
@@ -39,9 +41,16 @@ def require_auth(fn):
         token = _get_token()
         if not token:
             return jsonify(error="not_authenticated"), 401
-        session_row = db.get_session(token)
+        # "session_expired" only for a token that really was a session once;
+        # anything else (a typo, a phone token unlocked with the wrong PIN)
+        # was never valid, and too many of those lock token checks for a while.
+        session_row, problem, retry_after = db.lookup_session(token, client_ip())
+        if problem == "too_many_attempts":
+            resp = jsonify(error=problem, retry_after=retry_after)
+            resp.headers["Retry-After"] = str(retry_after)
+            return resp, 429
         if session_row is None:
-            return jsonify(error="session_expired"), 401
+            return jsonify(error=problem), 401
         g.token = token
         g.telegram_user_id = session_row["telegram_user_id"]
         g.session_string = crypto.decrypt(session_row["encrypted_session"])
@@ -117,11 +126,41 @@ def login_verify():
 @bp.route("/chats", methods=["GET"])
 @require_auth
 def chats():
+    # ?limit=N asks for only the N most recent chats (1..50, default 50).
+    # Clients with small reply buffers, like the NooxShell phone app, use it
+    # to keep the reply well inside what they can hold.
+    limit = max(1, min(request.args.get("limit", default=MAX_BATCH_AVATAR_IDS, type=int), MAX_BATCH_AVATAR_IDS))
+    if "folder" in request.args:
+        return _folder_chats(request.args.get("folder", type=int), limit)
     try:
-        dialogs = list_dialogs(g.session_string)
+        dialogs = list_dialogs(g.session_string, limit=limit)
     except TeleliteError as e:
         return _error_response(e)
     return jsonify(chats=dialogs)
+
+
+# The fields of a chat in a /chats reply; folder sections carry more
+# (kind, muted, date, ...) that only the browser client's folder rules use.
+_CHAT_FIELDS = ("chat_id", "name", "unread_count", "can_reply", "has_photo", "is_self")
+
+
+def _folder_chats(folder_id, limit):
+    """?folder=<id>: one Telegram folder's chats plus the list of folders,
+    so a client can draw folder tabs and the current tab from one reply.
+    Folder 0 is "All chats"; an id that doesn't exist (any more) falls back
+    to it, and "folder" in the reply says which one was used."""
+    try:
+        sections = load_chat_list(g.session_string)
+    except TeleliteError as e:
+        return _error_response(e)
+    current = next((s for s in sections if s["id"] == folder_id), sections[0])
+    return jsonify(
+        folder=current["id"],
+        folders=[{"id": s["id"], "title": s["title"], "unread": s["unread"]} for s in sections],
+        chats=[
+            {k: c[k] for k in _CHAT_FIELDS if k in c} for c in current["chats"][:limit]
+        ],
+    )
 
 
 @bp.route("/chats/<chat_id>/avatar", methods=["GET"])
@@ -209,7 +248,79 @@ def get_chat_messages(chat_id):
     # The phone apps only show "text", so a message without any gets a
     # label for what it is instead, e.g. "[photo]".
     msgs = [dict(m, text=m["text"] or f"[{m.get('media') or 'non-text message'}]") for m in msgs]
+    max_bytes = request.args.get("max_bytes", type=int)
+    if max_bytes:
+        return _within_bytes(msgs, max(MIN_MESSAGES_BYTES, max_bytes))
     return jsonify(messages=msgs)
+
+
+# The smallest ?max_bytes honoured: room for one message with a few words.
+MIN_MESSAGES_BYTES = 200
+
+
+def _within_bytes(msgs, max_bytes):
+    """?max_bytes=N, for clients with a fixed-size reply buffer (the NooxShell
+    phone app): the newest messages whose reply body fits in N bytes. Older
+    ones are left out (the client can page back with before_id as usual);
+    if even the newest message alone is too big, its text is shortened to
+    fit and the message gets "cut": true."""
+    def size(ms):
+        return len(jsonify(messages=ms).get_data())
+
+    while len(msgs) > 1 and size(msgs) > max_bytes:
+        msgs = msgs[1:]
+    if msgs and size(msgs) > max_bytes:
+        text = msgs[0]["text"]
+        lo, hi = 0, len(text)  # longest prefix (in characters) that fits
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if size([dict(msgs[0], text=text[:mid] + "...", cut=True)]) <= max_bytes:
+                lo = mid
+            else:
+                hi = mid - 1
+        msgs = [dict(msgs[0], text=text[:lo] + "...", cut=True)]
+    return jsonify(messages=msgs)
+
+
+# Box and byte budget limits for a message photo (see get_message_photo).
+PHOTO_DEFAULT_PX = (160, 200)
+PHOTO_MAX_PX = 640
+MIN_PHOTO_BYTES = 1000
+
+
+@bp.route("/chats/<chat_id>/messages/<int:message_id>/photo", methods=["GET"])
+@require_auth
+def get_message_photo(chat_id, message_id):
+    """A message's photo as a baseline JPEG fitting ?w= x ?h= pixels (aspect
+    kept, never enlarged; default 160x200, at most 640) and, with
+    ?max_bytes=N, at most N bytes: the best quality that fits, then a
+    smaller picture. For clients that decode JPEG themselves into a
+    fixed-size buffer, like the NooxShell phone app. Messages with a photo
+    say "media": "photo" in /messages."""
+    parsed_chat_id = parse_chat_id(chat_id)
+    if parsed_chat_id is None:
+        return jsonify(error="invalid_request", message="chat_id must be an integer"), 400
+
+    def side(name, default):
+        value = request.args.get(name, default=default, type=int)
+        return max(16, min(value, PHOTO_MAX_PX))
+
+    max_w, max_h = side("w", PHOTO_DEFAULT_PX[0]), side("h", PHOTO_DEFAULT_PX[1])
+    max_bytes = request.args.get("max_bytes", type=int)
+    if max_bytes is not None:
+        max_bytes = max(MIN_PHOTO_BYTES, max_bytes)
+    try:
+        photo = message_photo_fitted(
+            g.session_string, parsed_chat_id, message_id, max_w, max_h, max_bytes
+        )
+    except TeleliteError as e:
+        return _error_response(e)
+    if photo is None:
+        return jsonify(error="not_found", message="No photo in this message."), 404
+    resp = Response(photo, mimetype="image/jpeg")
+    # A message's photo never changes; only this account may see it.
+    resp.headers["Cache-Control"] = "private, max-age=604800"
+    return resp
 
 
 @bp.route("/chats/<chat_id>/messages", methods=["POST"])
@@ -218,7 +329,11 @@ def post_chat_message(chat_id):
     parsed_chat_id = parse_chat_id(chat_id)
     if parsed_chat_id is None:
         return jsonify(error="invalid_request", message="chat_id must be an integer"), 400
-    data = request.get_json(silent=True) or {}
+    # force=True: read the body as JSON whatever Content-Type says, so small
+    # clients (the NooxShell phone app) needn't send the header.
+    data = request.get_json(force=True, silent=True) or {}
+    if not isinstance(data, dict):
+        data = {}
     text = (data.get("text") or "").strip()
     if not text:
         return jsonify(error="invalid_request", message="text is required"), 400

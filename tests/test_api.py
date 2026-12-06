@@ -1,6 +1,6 @@
 from unittest.mock import patch
 
-from telelite import db
+from telelite import config, db
 from telelite.telegram_client import TeleliteError
 from .conftest import auth_header
 
@@ -98,10 +98,98 @@ def test_chats_requires_auth(client):
     assert resp.get_json()["error"] == "not_authenticated"
 
 
-def test_chats_rejects_invalid_token(client):
+def test_chats_rejects_unknown_token_as_not_authenticated(client):
     resp = client.get("/chats", headers=auth_header("not-a-real-token"))
     assert resp.status_code == 401
+    assert resp.get_json()["error"] == "not_authenticated"
+
+
+def _expire(token):
+    from datetime import timedelta
+    with db._connect() as conn:  # noqa: SLF001
+        conn.execute(
+            "UPDATE sessions SET expires_at = ? WHERE token = ?",
+            (db._iso(db._now() - timedelta(hours=1)), token),
+        )
+
+
+def test_chats_timed_out_token_is_session_expired(client, session_token):
+    token, _ = session_token
+    _expire(token)
+    resp = client.get("/chats", headers=auth_header(token))
+    assert resp.status_code == 401
     assert resp.get_json()["error"] == "session_expired"
+    # and it stays "expired" on later requests, after the row is gone
+    resp = client.get("/chats", headers=auth_header(token))
+    assert resp.get_json()["error"] == "session_expired"
+
+
+def _guess(client, n, addr="203.0.113.7"):
+    for i in range(n):
+        resp = client.get(
+            "/chats", headers=auth_header(f"guess-{addr}-{i}"),
+            environ_base={"REMOTE_ADDR": addr},
+        )
+    return resp
+
+
+def test_wrong_tokens_lock_that_address_out(client, session_token, monkeypatch):
+    monkeypatch.setattr(config, "AUTH_FAIL_IP_LIMIT", 3)
+    token, _ = session_token
+    assert _guess(client, 3).status_code == 401
+    resp = _guess(client, 1)
+    assert resp.status_code == 429
+    body = resp.get_json()
+    assert body["error"] == "too_many_attempts"
+    assert 0 < body["retry_after"] <= config.AUTH_FAIL_IP_WINDOW_MINUTES * 60
+    assert resp.headers["Retry-After"] == str(body["retry_after"])
+    # even a good token isn't checked from there: that would reveal the right guess
+    locked = client.get(
+        "/chats", headers=auth_header(token), environ_base={"REMOTE_ADDR": "203.0.113.7"}
+    )
+    assert locked.status_code == 429
+    # another address is unaffected
+    with patch("telelite.api.list_dialogs", return_value=[]):
+        ok = client.get(
+            "/chats", headers=auth_header(token), environ_base={"REMOTE_ADDR": "198.51.100.1"}
+        )
+    assert ok.status_code == 200
+
+
+def test_wrong_tokens_from_many_addresses_lock_everyone(client, monkeypatch):
+    monkeypatch.setattr(config, "AUTH_FAIL_GLOBAL_LIMIT", 4)
+    for i in range(4):
+        assert _guess(client, 1, addr=f"192.0.2.{i}").status_code == 401
+    assert _guess(client, 1, addr="192.0.2.99").status_code == 429
+
+
+def test_lockout_ends_when_failures_age_out(client, monkeypatch):
+    from datetime import timedelta
+    monkeypatch.setattr(config, "AUTH_FAIL_IP_LIMIT", 2)
+    _guess(client, 2)
+    assert _guess(client, 1).status_code == 429
+    with db._connect() as conn:  # noqa: SLF001
+        old = db._iso(db._now() - timedelta(minutes=config.AUTH_FAIL_IP_WINDOW_MINUTES + 1))
+        conn.execute("UPDATE auth_failures SET failed_at = ?", (old,))
+    assert _guess(client, 1).status_code == 401
+
+
+def test_expired_and_missing_tokens_dont_count_as_guesses(client, session_token, monkeypatch):
+    monkeypatch.setattr(config, "AUTH_FAIL_IP_LIMIT", 1)
+    token, _ = session_token
+    _expire(token)
+    for _ in range(3):
+        assert client.get("/chats", headers=auth_header(token)).get_json()["error"] == "session_expired"
+        assert client.get("/chats").get_json()["error"] == "not_authenticated"
+    assert _guess(client, 1, addr="127.0.0.1").status_code == 401
+
+
+def test_web_lockout_says_how_long_to_wait(client, monkeypatch):
+    monkeypatch.setattr(config, "AUTH_FAIL_IP_LIMIT", 1)
+    _guess(client, 1, addr="127.0.0.1")
+    client.set_cookie("telelite_token", "another-guess")
+    resp = client.get("/web/chats", follow_redirects=True)
+    assert b"Too many wrong logins" in resp.data
 
 
 def test_auth_accepts_cookie_as_well_as_bearer(client, session_token):
@@ -142,6 +230,145 @@ def test_chats_success_passes_through_can_reply(client, session_token):
     chats = resp.get_json()["chats"]
     assert chats[0]["can_reply"] is True
     assert chats[1]["can_reply"] is False
+
+
+def test_chats_default_limit_is_50(client, session_token):
+    token, _ = session_token
+    with patch("telelite.api.list_dialogs") as mock_dialogs:
+        mock_dialogs.return_value = []
+        client.get("/chats", headers=auth_header(token))
+    assert mock_dialogs.call_args.kwargs["limit"] == 50
+
+
+def test_chats_limit_is_passed_and_clamped(client, session_token):
+    token, _ = session_token
+    with patch("telelite.api.list_dialogs") as mock_dialogs:
+        mock_dialogs.return_value = []
+        client.get("/chats?limit=20", headers=auth_header(token))
+        assert mock_dialogs.call_args.kwargs["limit"] == 20
+        client.get("/chats?limit=999", headers=auth_header(token))
+        assert mock_dialogs.call_args.kwargs["limit"] == 50
+        client.get("/chats?limit=0", headers=auth_header(token))
+        assert mock_dialogs.call_args.kwargs["limit"] == 1
+
+
+def _sections():
+    def chat(i, unread=0):
+        return {
+            "chat_id": i, "name": f"Chat {i}", "unread_count": unread, "can_reply": True,
+            "has_photo": False, "kind": "contact", "unread": bool(unread), "muted": False,
+            "archived": False, "date": None,
+        }
+    return [
+        {"id": 0, "title": "All chats", "unread": 1, "total": 3,
+         "chats": [chat(1, unread=2), chat(2), chat(3)]},
+        {"id": 2, "title": "Work", "unread": 0, "total": 1, "chats": [chat(3)]},
+    ]
+
+
+def test_chats_folder_gives_tabs_and_that_folders_chats(client, session_token):
+    token, _ = session_token
+    with patch("telelite.api.load_chat_list") as mock_load:
+        mock_load.return_value = _sections()
+        resp = client.get("/chats?folder=2", headers=auth_header(token))
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert data["folder"] == 2
+    assert data["folders"] == [
+        {"id": 0, "title": "All chats", "unread": 1},
+        {"id": 2, "title": "Work", "unread": 0},
+    ]
+    assert [c["chat_id"] for c in data["chats"]] == [3]
+    # only the fields a /chats reply always has, not the folder-rule extras
+    assert set(data["chats"][0]) == {"chat_id", "name", "unread_count", "can_reply", "has_photo"}
+
+
+def test_chats_folder_respects_limit(client, session_token):
+    token, _ = session_token
+    with patch("telelite.api.load_chat_list") as mock_load:
+        mock_load.return_value = _sections()
+        data = client.get("/chats?folder=0&limit=2", headers=auth_header(token)).get_json()
+    assert [c["chat_id"] for c in data["chats"]] == [1, 2]
+
+
+def test_chats_unknown_folder_falls_back_to_all_chats(client, session_token):
+    token, _ = session_token
+    with patch("telelite.api.load_chat_list") as mock_load:
+        mock_load.return_value = _sections()
+        data = client.get("/chats?folder=99", headers=auth_header(token)).get_json()
+    assert data["folder"] == 0
+    assert len(data["chats"]) == 3
+
+
+def _msgs(n, text="hello there"):
+    return [{"id": i, "out": i % 2 == 0, "text": f"{text} {i}", "media": None} for i in range(1, n + 1)]
+
+
+def test_messages_max_bytes_keeps_newest_that_fit(client, session_token):
+    token, _ = session_token
+    with patch("telelite.api.get_messages") as mock_get:
+        mock_get.return_value = _msgs(20)
+        resp = client.get("/chats/1/messages?limit=20&max_bytes=400", headers=auth_header(token))
+    assert len(resp.get_data()) <= 400
+    ids = [m["id"] for m in resp.get_json()["messages"]]
+    assert ids == list(range(ids[0], 21))  # a run ending with the newest
+    assert 1 < len(ids) < 20
+
+
+def test_messages_max_bytes_cuts_one_huge_message(client, session_token):
+    token, _ = session_token
+    with patch("telelite.api.get_messages") as mock_get:
+        mock_get.return_value = _msgs(3, text="አበበ " * 400)  # Amharic: 6 bytes a letter as \u escapes
+        resp = client.get("/chats/1/messages?max_bytes=1000", headers=auth_header(token))
+    assert len(resp.get_data()) <= 1000
+    (m,) = resp.get_json()["messages"]
+    assert m["id"] == 3 and m["cut"] is True and m["text"].endswith("...")
+    assert len(resp.get_data()) > 900  # uses the room it has
+
+
+def test_messages_without_max_bytes_unchanged(client, session_token):
+    token, _ = session_token
+    with patch("telelite.api.get_messages") as mock_get:
+        mock_get.return_value = _msgs(20)
+        data = client.get("/chats/1/messages", headers=auth_header(token)).get_json()
+    assert len(data["messages"]) == 20 and not any("cut" in m for m in data["messages"])
+
+
+def test_post_message_reads_json_without_content_type(client, session_token):
+    token, _ = session_token
+    with patch("telelite.api.send_message") as mock_send:
+        mock_send.return_value = {"id": 7, "date": None}
+        resp = client.post(
+            "/chats/-100123/messages", data='{"text": "selam"}', headers=auth_header(token)
+        )
+    assert resp.status_code == 200
+    assert resp.get_json()["message"]["id"] == 7
+    assert mock_send.call_args.args[1:] == (-100123, "selam")
+
+
+def test_post_message_non_object_body_is_rejected(client, session_token):
+    token, _ = session_token
+    resp = client.post("/chats/1/messages", data='["x"]', headers=auth_header(token))
+    assert resp.status_code == 400
+
+
+def test_chats_folder_error_is_reported(client, session_token):
+    token, _ = session_token
+    with patch("telelite.api.load_chat_list") as mock_load:
+        mock_load.side_effect = TeleliteError("Rate limited", code="flood_wait", retry_after=5)
+        resp = client.get("/chats?folder=0", headers=auth_header(token))
+    assert resp.status_code == 429
+
+
+def test_list_dialogs_passes_limit_to_telegram():
+    import asyncio
+    from unittest.mock import AsyncMock
+    from telelite.telegram_client import _list_dialogs
+
+    mock_client = AsyncMock()
+    mock_client.get_dialogs.return_value = []
+    asyncio.run(_list_dialogs(mock_client, 20))
+    mock_client.get_dialogs.assert_awaited_once_with(limit=20)
 
 
 def test_list_dialogs_can_reply_self_owned_channel():
