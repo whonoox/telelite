@@ -3,7 +3,10 @@ from datetime import datetime, timezone
 
 from telethon import TelegramClient, utils
 from telethon.errors import (
+    ChatForwardsRestrictedError,
+    ChatWriteForbiddenError,
     FloodWaitError,
+    MessageIdInvalidError,
     PhoneCodeExpiredError,
     PhoneCodeInvalidError,
     PhoneNumberInvalidError,
@@ -583,15 +586,19 @@ def download_message_photo(session_string, chat_id, message_id, min_px=_PHOTO_FE
         raise TeleliteError(f"Could not load photo: {e}")
 
 
-async def _send_message(client, chat_id, text):
+async def _send_message(client, chat_id, text, reply_to=None):
     entity = await _resolve_entity(client, chat_id)
-    m = await client.send_message(entity, text)
+    m = await client.send_message(entity, text, reply_to=reply_to)
     return {"id": m.id, "date": m.date.isoformat() if m.date else None}
 
 
-def send_message(session_string, chat_id, text):
+def send_message(session_string, chat_id, text, reply_to=None):
+    """Send `text` to a chat; with `reply_to`, as a reply to that message
+    of the chat."""
     try:
-        return _run(_with_client(session_string, lambda c: _send_message(c, chat_id, text)))
+        return _run(
+            _with_client(session_string, lambda c: _send_message(c, chat_id, text, reply_to))
+        )
     except FloodWaitError as e:
         raise TeleliteError(
             "Rate limited by Telegram, please wait.", code="flood_wait", retry_after=e.seconds
@@ -600,6 +607,42 @@ def send_message(session_string, chat_id, text):
         raise
     except Exception as e:
         raise TeleliteError(f"Could not send message: {e}")
+
+
+async def _forward_message(client, chat_id, message_id, to_chat_id):
+    source = await _resolve_entity(client, chat_id)
+    target = await _resolve_entity(client, to_chat_id)
+    sent = await client.forward_messages(target, message_id, source)
+    m = sent[0] if isinstance(sent, list) else sent
+    if m is None:  # Telegram took the request but the message isn't there (deleted)
+        raise TeleliteError("That message is no longer there.", code="not_found")
+    return {"id": m.id, "date": m.date.isoformat() if m.date else None}
+
+
+def forward_message(session_string, chat_id, message_id, to_chat_id):
+    """Forward one message of a chat to another chat (or the same one), the
+    way Telegram's own forward does: it keeps saying who it is from."""
+    try:
+        return _run(
+            _with_client(
+                session_string, lambda c: _forward_message(c, chat_id, message_id, to_chat_id)
+            )
+        )
+    except FloodWaitError as e:
+        raise TeleliteError(
+            "Rate limited by Telegram, please wait.", code="flood_wait", retry_after=e.seconds
+        )
+    except TeleliteError:
+        raise
+    # Short reasons a small screen can show whole.
+    except ChatForwardsRestrictedError:
+        raise TeleliteError("That chat does not allow forwarding.", code="forward_restricted")
+    except ChatWriteForbiddenError:
+        raise TeleliteError("You can't write in that chat.", code="chat_write_forbidden")
+    except MessageIdInvalidError:
+        raise TeleliteError("That message is no longer there.", code="not_found")
+    except Exception as e:
+        raise TeleliteError(f"Could not forward: {e}")
 
 
 async def _log_out(client):

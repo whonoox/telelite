@@ -9,6 +9,7 @@ from .avatars import get_avatar_thumbnail, get_avatar_thumbnails
 from .photos import message_photo_fitted
 from .telegram_client import (
     TeleliteError,
+    forward_message,
     get_messages,
     list_dialogs,
     load_chat_list,
@@ -60,7 +61,7 @@ def require_auth(fn):
 
 
 def _error_response(e: TeleliteError):
-    status = 429 if e.code == "flood_wait" else 400
+    status = 429 if e.code == "flood_wait" else 404 if e.code == "not_found" else 400
     return jsonify(error=e.code, message=str(e), retry_after=e.retry_after), status
 
 
@@ -370,8 +371,41 @@ def post_chat_message(chat_id):
     text = (data.get("text") or "").strip()
     if not text:
         return jsonify(error="invalid_request", message="text is required"), 400
+    # "reply_to": <message id> sends it as a reply to that message of the chat.
+    reply_to = data.get("reply_to")
+    if reply_to is not None and not _is_message_id(reply_to):
+        return jsonify(error="invalid_request", message="reply_to must be a message id"), 400
     try:
-        sent = send_message(g.session_string, parsed_chat_id, text)
+        sent = send_message(g.session_string, parsed_chat_id, text, reply_to=reply_to)
+    except TeleliteError as e:
+        return _error_response(e)
+    return jsonify(message=sent)
+
+
+def _is_message_id(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+@bp.route("/chats/<chat_id>/messages/<int:message_id>/forward", methods=["POST"])
+@require_auth
+def forward_chat_message(chat_id, message_id):
+    """Forward one message to another chat: {"to_chat_id": <chat id>} (the
+    same chat is allowed). Replies like sending does, with the new
+    message's id and date."""
+    parsed_chat_id = parse_chat_id(chat_id)
+    if parsed_chat_id is None:
+        return jsonify(error="invalid_request", message="chat_id must be an integer"), 400
+    data = request.get_json(force=True, silent=True) or {}
+    if not isinstance(data, dict):
+        data = {}
+    to_chat_id = data.get("to_chat_id")
+    if isinstance(to_chat_id, bool) or not isinstance(to_chat_id, (int, str)):
+        to_chat_id = None
+    to_chat_id = parse_chat_id(to_chat_id)
+    if to_chat_id is None or message_id <= 0:
+        return jsonify(error="invalid_request", message="to_chat_id is required"), 400
+    try:
+        sent = forward_message(g.session_string, parsed_chat_id, message_id, to_chat_id)
     except TeleliteError as e:
         return _error_response(e)
     return jsonify(message=sent)

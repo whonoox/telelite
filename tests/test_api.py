@@ -1,3 +1,4 @@
+import pytest
 from unittest.mock import patch
 
 from telelite import config, db
@@ -521,6 +522,118 @@ def test_post_message_success(client, session_token):
         )
     assert resp.status_code == 200
     assert resp.get_json()["message"]["id"] == 42
+
+
+def test_post_message_plain_has_no_reply_to(client, session_token):
+    token, session_string = session_token
+    with patch("telelite.api.send_message") as mock_send:
+        mock_send.return_value = {"id": 42, "date": None}
+        client.post("/chats/123/messages", json={"text": "hello"}, headers=auth_header(token))
+    mock_send.assert_called_once_with(session_string, 123, "hello", reply_to=None)
+
+
+def test_post_message_as_a_reply(client, session_token):
+    token, session_string = session_token
+    with patch("telelite.api.send_message") as mock_send:
+        mock_send.return_value = {"id": 43, "date": None}
+        resp = client.post(
+            "/chats/-100123/messages", data='{"text":"yes","reply_to":777}', headers=auth_header(token)
+        )
+    assert resp.status_code == 200 and resp.get_json()["message"]["id"] == 43
+    mock_send.assert_called_once_with(session_string, -100123, "yes", reply_to=777)
+
+
+@pytest.mark.parametrize("bad", ["777", 0, -5, True, 1.5, [1]])
+def test_post_message_rejects_a_bad_reply_to(client, session_token, bad):
+    token, _ = session_token
+    with patch("telelite.api.send_message") as mock_send:
+        resp = client.post(
+            "/chats/123/messages", json={"text": "yes", "reply_to": bad}, headers=auth_header(token)
+        )
+    assert resp.status_code == 400 and resp.get_json()["error"] == "invalid_request"
+    mock_send.assert_not_called()
+
+
+def test_forward_message(client, session_token):
+    token, session_string = session_token
+    with patch("telelite.api.forward_message") as mock_forward:
+        mock_forward.return_value = {"id": 9, "date": "2026-01-01T00:00:00+00:00"}
+        # as the phone sends it: no Content-Type, the id as a bare number
+        resp = client.post(
+            "/chats/-100123/messages/555/forward", data='{"to_chat_id":-100777}', headers=auth_header(token)
+        )
+    assert resp.status_code == 200 and resp.get_json()["message"]["id"] == 9
+    mock_forward.assert_called_once_with(session_string, -100123, 555, -100777)
+
+
+def test_forward_message_needs_auth_and_a_target(client, session_token):
+    token, _ = session_token
+    assert client.post("/chats/1/messages/5/forward", json={"to_chat_id": 2}).status_code == 401
+    with patch("telelite.api.forward_message") as mock_forward:
+        for body in ({}, {"to_chat_id": "abc"}, {"to_chat_id": None}, {"to_chat_id": True}, [5]):
+            resp = client.post("/chats/1/messages/5/forward", json=body, headers=auth_header(token))
+            assert resp.status_code == 400 and resp.get_json()["error"] == "invalid_request"
+        resp = client.post("/chats/x/messages/5/forward", json={"to_chat_id": 2}, headers=auth_header(token))
+        assert resp.status_code == 400
+    mock_forward.assert_not_called()
+
+
+def test_forward_message_reports_telegrams_refusal(client, session_token):
+    from telelite.telegram_client import TeleliteError
+
+    token, _ = session_token
+    with patch("telelite.api.forward_message") as mock_forward:
+        mock_forward.side_effect = TeleliteError("That chat does not allow forwarding.", code="forward_restricted")
+        resp = client.post("/chats/1/messages/5/forward", json={"to_chat_id": 2}, headers=auth_header(token))
+        assert resp.status_code == 400 and resp.get_json()["error"] == "forward_restricted"
+        mock_forward.side_effect = TeleliteError("That message is no longer there.", code="not_found")
+        resp = client.post("/chats/1/messages/5/forward", json={"to_chat_id": 2}, headers=auth_header(token))
+        assert resp.status_code == 404 and resp.get_json()["error"] == "not_found"
+        mock_forward.side_effect = TeleliteError("wait", code="flood_wait", retry_after=30)
+        resp = client.post("/chats/1/messages/5/forward", json={"to_chat_id": 2}, headers=auth_header(token))
+        assert resp.status_code == 429 and resp.get_json()["retry_after"] == 30
+
+
+def test_forward_and_reply_reach_telegram_the_right_way():
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from telelite.telegram_client import TeleliteError, _forward_message, _send_message
+
+    sent = SimpleNamespace(id=77, date=None)
+    tg = SimpleNamespace(
+        get_input_entity=AsyncMock(side_effect=lambda chat_id: f"peer{chat_id}"),
+        forward_messages=AsyncMock(return_value=sent),
+        send_message=AsyncMock(return_value=sent),
+    )
+    assert asyncio.run(_forward_message(tg, 1, 555, 2)) == {"id": 77, "date": None}
+    tg.forward_messages.assert_awaited_once_with("peer2", 555, "peer1")
+    assert asyncio.run(_send_message(tg, 1, "yes", 555)) == {"id": 77, "date": None}
+    tg.send_message.assert_awaited_once_with("peer1", "yes", reply_to=555)
+    tg.forward_messages = AsyncMock(return_value=None)  # the message is gone
+    with pytest.raises(TeleliteError) as e:
+        asyncio.run(_forward_message(tg, 1, 555, 2))
+    assert e.value.code == "not_found"
+
+
+def test_forward_message_gives_short_reasons_for_telegrams_refusals():
+    from telethon.errors import ChatForwardsRestrictedError, ChatWriteForbiddenError, MessageIdInvalidError
+
+    from telelite.telegram_client import TeleliteError, forward_message
+
+    for error, code in (
+        (ChatForwardsRestrictedError(None), "forward_restricted"),
+        (ChatWriteForbiddenError(None), "chat_write_forbidden"),
+        (MessageIdInvalidError(None), "not_found"),
+        (RuntimeError("boom"), "telegram_error"),
+    ):
+        with patch("telelite.telegram_client._run", side_effect=error), patch(
+            "telelite.telegram_client._with_client", new=lambda *a: None
+        ):
+            with pytest.raises(TeleliteError) as e:
+                forward_message("session", 1, 5, 2)
+        assert e.value.code == code and len(str(e.value)) < 40
 
 
 # ---- avatar ----
