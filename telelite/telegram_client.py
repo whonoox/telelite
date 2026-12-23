@@ -437,26 +437,44 @@ def load_chat_list(session_string):
         raise TeleliteError(f"Could not load chats: {e}")
 
 
-async def _get_messages(client, chat_id, before_id, limit):
+async def _get_messages(client, chat_id, before_id, limit, senders=False):
     entity = await _resolve_entity(client, chat_id)
     kwargs = {"limit": limit}
     if before_id:
         kwargs["max_id"] = before_id
     messages = list(await client.get_messages(entity, **kwargs))
     messages.reverse()  # oldest -> newest, per v1 conversation-view spec
-    # sender_id and date aren't rendered by any client (v1 conversation view
-    # only shows out/text) -- left out of the payload rather than shipped
-    # as dead weight over a slow connection. "text" is the message or
-    # caption (possibly empty); "media" names any attachment.
-    return [
-        {
+    # The date isn't rendered by any client (v1 conversation view only
+    # shows out/text) -- left out of the payload rather than shipped as
+    # dead weight over a slow connection. "text" is the message or caption
+    # (possibly empty); "media" names any attachment; "from" is there only
+    # for a client that asked for senders, and only where it says something.
+    result = []
+    for m in messages:
+        record = {
             "id": m.id,
             "out": bool(m.out),
             "text": m.message or "",
             "media": _media_label(m),
         }
-        for m in messages
-    ]
+        sender = _sender_name(m) if senders else None
+        if sender:
+            record["from"] = sender
+        result.append(record)
+    return result
+
+
+# Longest sender name sent: a name tag is one short line on a small screen.
+SENDER_NAME_MAX = 32
+
+
+def _sender_name(m):
+    """Who a message in a group is from, for a name tag on its bubble; None
+    where a tag would say nothing: the owner's own messages, private chats
+    (the chat's name says it) and a channel's posts."""
+    if m.out or not m.is_group or m.sender is None:
+        return None
+    return utils.get_display_name(m.sender)[:SENDER_NAME_MAX].strip() or None
 
 
 def _media_label(m):
@@ -503,10 +521,15 @@ def _is_photo(m):
     return isinstance(m.media, types.MessageMediaPhoto) and m.media.photo is not None
 
 
-def get_messages(session_string, chat_id, before_id=None, limit=20):
+def get_messages(session_string, chat_id, before_id=None, limit=20, senders=False):
+    """A chat's messages, oldest first: the newest `limit`, or those before
+    message `before_id`. With `senders`, a group's incoming messages also
+    say who each is "from"."""
     try:
         return _run(
-            _with_client(session_string, lambda c: _get_messages(c, chat_id, before_id, limit))
+            _with_client(
+                session_string, lambda c: _get_messages(c, chat_id, before_id, limit, senders)
+            )
         )
     except FloodWaitError as e:
         raise TeleliteError(

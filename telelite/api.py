@@ -241,8 +241,13 @@ def get_chat_messages(chat_id):
         return jsonify(error="invalid_request", message="chat_id must be an integer"), 400
     before_id = request.args.get("before_id", type=int)
     limit = max(1, min(request.args.get("limit", default=20, type=int), 50))
+    # ?senders=1: in a group, each incoming message also says who it is
+    # "from" (a display name), for clients that put name tags on bubbles.
+    senders = bool(request.args.get("senders", default=0, type=int))
     try:
-        msgs = get_messages(g.session_string, parsed_chat_id, before_id=before_id, limit=limit)
+        msgs = get_messages(
+            g.session_string, parsed_chat_id, before_id=before_id, limit=limit, senders=senders
+        )
     except TeleliteError as e:
         return _error_response(e)
     # The phone apps only show "text", so a message without any gets a

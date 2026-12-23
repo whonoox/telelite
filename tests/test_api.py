@@ -433,6 +433,20 @@ def test_get_messages_passes_pagination_params(client, session_token):
     assert kwargs["limit"] == 10
 
 
+def test_get_messages_asks_for_senders_only_on_request(client, session_token):
+    token, _ = session_token
+    with patch("telelite.api.get_messages") as mock_get_messages:
+        mock_get_messages.return_value = [
+            {"id": 1, "out": False, "text": "hi", "media": None, "from": "Abebe Kebede"}
+        ]
+        plain = client.get("/chats/123/messages", headers=auth_header(token))
+        assert mock_get_messages.call_args.kwargs["senders"] is False
+        tagged = client.get("/chats/123/messages?senders=1&max_bytes=7000", headers=auth_header(token))
+        assert mock_get_messages.call_args.kwargs["senders"] is True
+    assert plain.status_code == 200
+    assert tagged.get_json()["messages"][0]["from"] == "Abebe Kebede"
+
+
 def test_get_messages_clamps_limit_to_50(client, session_token):
     token, _ = session_token
     with patch("telelite.api.get_messages") as mock_get_messages:

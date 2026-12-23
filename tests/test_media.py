@@ -1,12 +1,13 @@
 import io
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from PIL import Image
 from telethon.tl import types
 
 from telelite import photos
-from telelite.telegram_client import _media_label, _pick_photo_size
+from telelite.telegram_client import _media_label, _pick_photo_size, _sender_name
 
 NOW = datetime(2026, 11, 5, tzinfo=timezone.utc)
 PEER = types.PeerUser(1)
@@ -167,3 +168,22 @@ def test_api_photo_fetches_the_smallest_size_covering_the_box():
     with patch("telelite.photos.download_message_photo", return_value=_busy_jpeg()) as dl:
         photos.message_photo_fitted("s", 5, 9, 240, 300, 7000)
     dl.assert_called_once_with("s", 5, 9, min_px=300)
+
+
+def _from(out=False, is_group=True, sender=None):
+    return SimpleNamespace(out=out, is_group=is_group, sender=sender)
+
+
+def test_sender_name_only_for_others_in_groups():
+    abebe = types.User(id=7, first_name="Abebe", last_name="Kebede")
+    assert _sender_name(_from(sender=abebe)) == "Abebe Kebede"
+    assert _sender_name(_from(sender=types.User(id=8, first_name="ሃና"))) == "ሃና"
+    assert _sender_name(_from(out=True, sender=abebe)) is None  # the owner's own
+    assert _sender_name(_from(is_group=False, sender=abebe)) is None  # private chat, channel
+    assert _sender_name(_from(sender=None)) is None
+    assert _sender_name(_from(sender=types.User(id=9, deleted=True))) is None  # no name left
+    # an anonymous admin posts as the group itself
+    group = types.Channel(id=5, title="Study group", photo=None, date=NOW, megagroup=True)
+    assert _sender_name(_from(sender=group)) == "Study group"
+    long = types.User(id=10, first_name="A" * 40, last_name="B")
+    assert _sender_name(_from(sender=long)) == "A" * 32
