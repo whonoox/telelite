@@ -291,6 +291,38 @@ def test_chats_folder_respects_limit(client, session_token):
     assert [c["chat_id"] for c in data["chats"]] == [1, 2]
 
 
+def test_chats_folder_pages_with_offset_and_says_if_more(client, session_token):
+    token, _ = session_token
+    with patch("telelite.api.load_chat_list") as mock_load:
+        mock_load.return_value = _sections()
+        first = client.get("/chats?folder=0&limit=2", headers=auth_header(token)).get_json()
+        rest = client.get("/chats?folder=0&limit=2&offset=2", headers=auth_header(token)).get_json()
+        past = client.get("/chats?folder=0&limit=2&offset=9", headers=auth_header(token)).get_json()
+    assert [c["chat_id"] for c in first["chats"]] == [1, 2] and first["more"] is True
+    assert [c["chat_id"] for c in rest["chats"]] == [3] and rest["more"] is False
+    assert past["chats"] == [] and past["more"] is False
+    assert rest["folders"] == first["folders"]  # the tabs come with every page
+
+
+def test_chats_folder_max_bytes_leaves_chats_off_the_end(client, session_token):
+    token, _ = session_token
+    sections = _sections()
+    sections[0]["chats"] = [dict(sections[0]["chats"][0], chat_id=i, name="አበበ " * 20) for i in range(1, 41)]
+    with patch("telelite.api.load_chat_list") as mock_load:
+        mock_load.return_value = sections
+        whole = client.get("/chats?folder=0&limit=20", headers=auth_header(token))
+        resp = client.get("/chats?folder=0&limit=20&max_bytes=3000", headers=auth_header(token))
+        nxt = client.get("/chats?folder=0&limit=20&max_bytes=3000&offset=%d" % len(resp.get_json()["chats"]),
+                         headers=auth_header(token))
+    assert len(whole.get_data()) > 3000 and len(whole.get_json()["chats"]) == 20
+    data = resp.get_json()
+    assert len(resp.get_data()) <= 3000
+    assert 1 < len(data["chats"]) < 20 and data["more"] is True
+    ids = [c["chat_id"] for c in data["chats"]]
+    assert ids == list(range(1, len(ids) + 1))  # from the start, in order
+    assert nxt.get_json()["chats"][0]["chat_id"] == len(ids) + 1  # and the next page carries on
+
+
 def test_chats_unknown_folder_falls_back_to_all_chats(client, session_token):
     token, _ = session_token
     with patch("telelite.api.load_chat_list") as mock_load:
@@ -313,6 +345,21 @@ def test_messages_max_bytes_keeps_newest_that_fit(client, session_token):
     ids = [m["id"] for m in resp.get_json()["messages"]]
     assert ids == list(range(ids[0], 21))  # a run ending with the newest
     assert 1 < len(ids) < 20
+    assert resp.get_json()["older"] is True  # some were left out
+
+
+def test_messages_max_bytes_says_whether_older_ones_exist(client, session_token):
+    token, _ = session_token
+    with patch("telelite.api.get_messages") as mock_get:
+        mock_get.return_value = _msgs(5)
+        few = client.get("/chats/1/messages?limit=20&max_bytes=7000", headers=auth_header(token)).get_json()
+        mock_get.return_value = _msgs(20)
+        full = client.get("/chats/1/messages?limit=20&max_bytes=7000", headers=auth_header(token)).get_json()
+        mock_get.return_value = []
+        none = client.get("/chats/1/messages?limit=20&max_bytes=7000&before_id=1", headers=auth_header(token)).get_json()
+    assert few["older"] is False and len(few["messages"]) == 5  # fewer than asked for: the chat's start
+    assert full["older"] is True and len(full["messages"]) == 20  # a full page: likely more before it
+    assert none == {"messages": [], "older": False}
 
 
 def test_messages_max_bytes_cuts_one_huge_message(client, session_token):
@@ -323,6 +370,7 @@ def test_messages_max_bytes_cuts_one_huge_message(client, session_token):
     assert len(resp.get_data()) <= 1000
     (m,) = resp.get_json()["messages"]
     assert m["id"] == 3 and m["cut"] is True and m["text"].endswith("...")
+    assert resp.get_json()["older"] is True
     assert len(resp.get_data()) > 900  # uses the room it has
 
 
@@ -332,6 +380,7 @@ def test_messages_without_max_bytes_unchanged(client, session_token):
         mock_get.return_value = _msgs(20)
         data = client.get("/chats/1/messages", headers=auth_header(token)).get_json()
     assert len(data["messages"]) == 20 and not any("cut" in m for m in data["messages"])
+    assert set(data) == {"messages"}  # nothing new for clients that don't ask
 
 
 def test_post_message_reads_json_without_content_type(client, session_token):

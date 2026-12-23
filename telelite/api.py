@@ -131,7 +131,12 @@ def chats():
     # to keep the reply well inside what they can hold.
     limit = max(1, min(request.args.get("limit", default=MAX_BATCH_AVATAR_IDS, type=int), MAX_BATCH_AVATAR_IDS))
     if "folder" in request.args:
-        return _folder_chats(request.args.get("folder", type=int), limit)
+        return _folder_chats(
+            request.args.get("folder", type=int),
+            limit,
+            max(0, request.args.get("offset", default=0, type=int)),
+            request.args.get("max_bytes", type=int),
+        )
     try:
         dialogs = list_dialogs(g.session_string, limit=limit)
     except TeleliteError as e:
@@ -144,23 +149,41 @@ def chats():
 _CHAT_FIELDS = ("chat_id", "name", "unread_count", "can_reply", "has_photo", "is_self")
 
 
-def _folder_chats(folder_id, limit):
+# The smallest ?max_bytes honoured for a folder's chats: tabs and a chat or two.
+MIN_CHATS_BYTES = 1000
+
+
+def _folder_chats(folder_id, limit, offset=0, max_bytes=None):
     """?folder=<id>: one Telegram folder's chats plus the list of folders,
     so a client can draw folder tabs and the current tab from one reply.
     Folder 0 is "All chats"; an id that doesn't exist (any more) falls back
-    to it, and "folder" in the reply says which one was used."""
+    to it, and "folder" in the reply says which one was used.
+
+    A client that can't hold the whole folder pages through it: ?offset=N
+    skips the first N chats, ?max_bytes=N keeps the reply body within N
+    bytes by leaving chats off its end, and "more" says whether the folder
+    has chats after the ones in this reply."""
     try:
         sections = load_chat_list(g.session_string)
     except TeleliteError as e:
         return _error_response(e)
     current = next((s for s in sections if s["id"] == folder_id), sections[0])
-    return jsonify(
-        folder=current["id"],
-        folders=[{"id": s["id"], "title": s["title"], "unread": s["unread"]} for s in sections],
-        chats=[
-            {k: c[k] for k in _CHAT_FIELDS if k in c} for c in current["chats"][:limit]
-        ],
-    )
+    chats = [{k: c[k] for k in _CHAT_FIELDS if k in c} for c in current["chats"][offset : offset + limit]]
+
+    def reply(n):
+        return jsonify(
+            folder=current["id"],
+            folders=[{"id": s["id"], "title": s["title"], "unread": s["unread"]} for s in sections],
+            chats=chats[:n],
+            more=offset + n < len(current["chats"]),
+        )
+
+    n = len(chats)
+    if max_bytes:
+        max_bytes = max(MIN_CHATS_BYTES, max_bytes)
+        while n > 1 and len(reply(n).get_data()) > max_bytes:
+            n -= 1
+    return reply(n)
 
 
 @bp.route("/chats/<chat_id>/avatar", methods=["GET"])
@@ -255,7 +278,8 @@ def get_chat_messages(chat_id):
     msgs = [dict(m, text=m["text"] or f"[{m.get('media') or 'non-text message'}]") for m in msgs]
     max_bytes = request.args.get("max_bytes", type=int)
     if max_bytes:
-        return _within_bytes(msgs, max(MIN_MESSAGES_BYTES, max_bytes))
+        # A full page: the chat very likely has older messages still.
+        return _within_bytes(msgs, max(MIN_MESSAGES_BYTES, max_bytes), older=len(msgs) >= limit)
     return jsonify(messages=msgs)
 
 
@@ -263,15 +287,19 @@ def get_chat_messages(chat_id):
 MIN_MESSAGES_BYTES = 200
 
 
-def _within_bytes(msgs, max_bytes):
+def _within_bytes(msgs, max_bytes, older=False):
     """?max_bytes=N, for clients with a fixed-size reply buffer (the NooxShell
     phone app): the newest messages whose reply body fits in N bytes. Older
     ones are left out (the client can page back with before_id as usual);
     if even the newest message alone is too big, its text is shortened to
-    fit and the message gets "cut": true."""
+    fit and the message gets "cut": true. "older" in the reply says whether
+    there are messages before these to page back to: some were left out
+    here, or the caller knows of more (`older`)."""
     def size(ms):
-        return len(jsonify(messages=ms).get_data())
+        return len(jsonify(messages=ms, older=True).get_data())
 
+    if len(msgs) > 1 and size(msgs) > max_bytes:
+        older = True
     while len(msgs) > 1 and size(msgs) > max_bytes:
         msgs = msgs[1:]
     if msgs and size(msgs) > max_bytes:
@@ -284,7 +312,7 @@ def _within_bytes(msgs, max_bytes):
             else:
                 hi = mid - 1
         msgs = [dict(msgs[0], text=text[:lo] + "...", cut=True)]
-    return jsonify(messages=msgs)
+    return jsonify(messages=msgs, older=older)
 
 
 # Box and byte budget limits for a message photo (see get_message_photo).
