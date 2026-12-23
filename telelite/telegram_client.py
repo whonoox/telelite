@@ -3,7 +3,10 @@ from datetime import datetime, timezone
 
 from telethon import TelegramClient, utils
 from telethon.errors import (
+    ChatForwardsRestrictedError,
+    ChatWriteForbiddenError,
     FloodWaitError,
+    MessageIdInvalidError,
     PhoneCodeExpiredError,
     PhoneCodeInvalidError,
     PhoneNumberInvalidError,
@@ -437,26 +440,44 @@ def load_chat_list(session_string):
         raise TeleliteError(f"Could not load chats: {e}")
 
 
-async def _get_messages(client, chat_id, before_id, limit):
+async def _get_messages(client, chat_id, before_id, limit, senders=False):
     entity = await _resolve_entity(client, chat_id)
     kwargs = {"limit": limit}
     if before_id:
         kwargs["max_id"] = before_id
     messages = list(await client.get_messages(entity, **kwargs))
     messages.reverse()  # oldest -> newest, per v1 conversation-view spec
-    # sender_id and date aren't rendered by any client (v1 conversation view
-    # only shows out/text) -- left out of the payload rather than shipped
-    # as dead weight over a slow connection. "text" is the message or
-    # caption (possibly empty); "media" names any attachment.
-    return [
-        {
+    # The date isn't rendered by any client (v1 conversation view only
+    # shows out/text) -- left out of the payload rather than shipped as
+    # dead weight over a slow connection. "text" is the message or caption
+    # (possibly empty); "media" names any attachment; "from" is there only
+    # for a client that asked for senders, and only where it says something.
+    result = []
+    for m in messages:
+        record = {
             "id": m.id,
             "out": bool(m.out),
             "text": m.message or "",
             "media": _media_label(m),
         }
-        for m in messages
-    ]
+        sender = _sender_name(m) if senders else None
+        if sender:
+            record["from"] = sender
+        result.append(record)
+    return result
+
+
+# Longest sender name sent: a name tag is one short line on a small screen.
+SENDER_NAME_MAX = 32
+
+
+def _sender_name(m):
+    """Who a message in a group is from, for a name tag on its bubble; None
+    where a tag would say nothing: the owner's own messages, private chats
+    (the chat's name says it) and a channel's posts."""
+    if m.out or not m.is_group or m.sender is None:
+        return None
+    return utils.get_display_name(m.sender)[:SENDER_NAME_MAX].strip() or None
 
 
 def _media_label(m):
@@ -503,10 +524,15 @@ def _is_photo(m):
     return isinstance(m.media, types.MessageMediaPhoto) and m.media.photo is not None
 
 
-def get_messages(session_string, chat_id, before_id=None, limit=20):
+def get_messages(session_string, chat_id, before_id=None, limit=20, senders=False):
+    """A chat's messages, oldest first: the newest `limit`, or those before
+    message `before_id`. With `senders`, a group's incoming messages also
+    say who each is "from"."""
     try:
         return _run(
-            _with_client(session_string, lambda c: _get_messages(c, chat_id, before_id, limit))
+            _with_client(
+                session_string, lambda c: _get_messages(c, chat_id, before_id, limit, senders)
+            )
         )
     except FloodWaitError as e:
         raise TeleliteError(
@@ -560,15 +586,19 @@ def download_message_photo(session_string, chat_id, message_id, min_px=_PHOTO_FE
         raise TeleliteError(f"Could not load photo: {e}")
 
 
-async def _send_message(client, chat_id, text):
+async def _send_message(client, chat_id, text, reply_to=None):
     entity = await _resolve_entity(client, chat_id)
-    m = await client.send_message(entity, text)
+    m = await client.send_message(entity, text, reply_to=reply_to)
     return {"id": m.id, "date": m.date.isoformat() if m.date else None}
 
 
-def send_message(session_string, chat_id, text):
+def send_message(session_string, chat_id, text, reply_to=None):
+    """Send `text` to a chat; with `reply_to`, as a reply to that message
+    of the chat."""
     try:
-        return _run(_with_client(session_string, lambda c: _send_message(c, chat_id, text)))
+        return _run(
+            _with_client(session_string, lambda c: _send_message(c, chat_id, text, reply_to))
+        )
     except FloodWaitError as e:
         raise TeleliteError(
             "Rate limited by Telegram, please wait.", code="flood_wait", retry_after=e.seconds
@@ -577,6 +607,42 @@ def send_message(session_string, chat_id, text):
         raise
     except Exception as e:
         raise TeleliteError(f"Could not send message: {e}")
+
+
+async def _forward_message(client, chat_id, message_id, to_chat_id):
+    source = await _resolve_entity(client, chat_id)
+    target = await _resolve_entity(client, to_chat_id)
+    sent = await client.forward_messages(target, message_id, source)
+    m = sent[0] if isinstance(sent, list) else sent
+    if m is None:  # Telegram took the request but the message isn't there (deleted)
+        raise TeleliteError("That message is no longer there.", code="not_found")
+    return {"id": m.id, "date": m.date.isoformat() if m.date else None}
+
+
+def forward_message(session_string, chat_id, message_id, to_chat_id):
+    """Forward one message of a chat to another chat (or the same one), the
+    way Telegram's own forward does: it keeps saying who it is from."""
+    try:
+        return _run(
+            _with_client(
+                session_string, lambda c: _forward_message(c, chat_id, message_id, to_chat_id)
+            )
+        )
+    except FloodWaitError as e:
+        raise TeleliteError(
+            "Rate limited by Telegram, please wait.", code="flood_wait", retry_after=e.seconds
+        )
+    except TeleliteError:
+        raise
+    # Short reasons a small screen can show whole.
+    except ChatForwardsRestrictedError:
+        raise TeleliteError("That chat does not allow forwarding.", code="forward_restricted")
+    except ChatWriteForbiddenError:
+        raise TeleliteError("You can't write in that chat.", code="chat_write_forbidden")
+    except MessageIdInvalidError:
+        raise TeleliteError("That message is no longer there.", code="not_found")
+    except Exception as e:
+        raise TeleliteError(f"Could not forward: {e}")
 
 
 async def _log_out(client):
